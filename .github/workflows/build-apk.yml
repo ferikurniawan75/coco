@@ -1,0 +1,68 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK parts
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build
+        run: |
+          PLATFORM="$ANDROID_HOME/platforms/android-35/android.jar"
+          TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p build/gen build/classes
+
+          "$TOOLS/aapt2" compile --dir res -o build/res.zip
+          VC=$((1 + ${{ github.run_number }}))
+          "$TOOLS/aapt2" link --min-sdk-version 26 --target-sdk-version 35 -I "$PLATFORM" \
+            --version-code "$VC" --version-name "1.0-${{ github.run_number }}" \
+            --manifest AndroidManifest.xml --java build/gen -o build/unaligned.apk build/res.zip
+
+          javac -source 17 -target 17 -cp "$PLATFORM" -d build/classes $(find build/gen src -name "*.java")
+          "$TOOLS/d8" --lib "$PLATFORM" --output build $(find build/classes -name "*.class")
+          (cd build && zip -q unaligned.apk classes.dex)
+
+          "$TOOLS/zipalign" -f -p 4 build/unaligned.apk build/aligned.apk
+          "$TOOLS/apksigner" sign --ks signing/coco-release.keystore --ks-pass "pass:2ee6f13c93ddd93a1d54bf4c" --ks-key-alias coco \
+            --out "build/auto-coc-${{ github.run_number }}.apk" build/aligned.apk
+          "$TOOLS/apksigner" verify --print-certs "build/auto-coc-${{ github.run_number }}.apk"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: auto-coc-apk
+          path: build/auto-coc-*.apk
+          retention-days: 30
+
+      - name: Publish release "latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=$(ls build/auto-coc-*.apk)
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest "$APK" --title "Build ${{ github.run_number }}" \
+            --notes "$(git log -1 --pretty=%s)" --prerelease
